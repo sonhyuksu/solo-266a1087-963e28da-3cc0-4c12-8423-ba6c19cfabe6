@@ -1,0 +1,55 @@
+{
+  "created_by": "shard_source/seed.py",
+  "encoding": "xor-2data+1parity",
+  "object_id": "demo-archive-001",
+  "object_sha256": "e53a8e5e3bde375efb6a4240c80466f2a8c19fcee907a9636e939732c104df46",
+  "object_size": 180000,
+  "slice_bytes": 32768,
+  "stripe_count": 3,
+  "stripe_data_bytes": 65536,
+  "stripes": [
+    {
+      "slices": {
+        "a": {
+          "sha256": "823a243d34d114c64198cfe2b72925744273d5b4e98e61a24d7e8d1f1aedb2e0"
+        },
+        "b": {
+          "sha256": "a0b4b94cdca5cd5348bc2c2946f4c8a5b992e5fbe31b52ccd31ae9a5857592d7"
+        },
+        "p": {
+          "sha256": "e978627cdc7a4a5f6ece90325cd10244b4dfc05dc1103b979eabfaf9b1148067"
+        }
+      },
+      "stripe": 0
+    },
+    {
+      "slices": {
+        "a": {
+          "sha256": "5e1ce9eb2e751155af02ac1170d520f0f0e13166934f6847e9796f72f2d485d2"
+        },
+        "b": {
+          "sha256": "5404901b2e6a37cf6d94025712f1232f5cbd4a00396fd50756273ab1c8eb0187"
+        },
+        "p": {
+          "sha256": "d4699ab6a5e9fc4f4ab230574d38ff814b8ea86386f06476a44e95151a1413c8"
+        }
+      },
+      "stripe": 1
+    },
+    {
+      "slices": {
+        "a": {
+          "sha256": "4621bd26fbad322eb824eb787e09187278f82c03076430a605077988827283c8"
+        },
+        "b": {
+          "sha256": "a2f6cdc40941ccfda2ccd7129abf751d324c7b7c33f31b3d30dc5a7e136d301c"
+        },
+        "p": {
+          "sha256": "57619fb109bb8624f35a75c4a6542b73bcf30f4c7b97ab193a27d7e23e4deae7"
+        }
+      },
+      "stripe": 2
+    }
+  ],
+  "version": 1
+}

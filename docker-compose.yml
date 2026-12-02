@@ -1,0 +1,74 @@
+# Archive range-recovery stack.
+#
+#   docker compose up --build
+#
+# Services:
+#   shard-source : local HTTP shard server with timeout/corruption injection
+#                  (also seeds deterministic demo data into ./data on first run)
+#   api          : FastAPI offset/length range API with stripe verification
+#                  and XOR reconstruction.
+#
+# Published ports:
+#   API           http://localhost:8000  (docs at /docs)
+#   shard source  http://localhost:8081   (fault control at /faults)
+
+services:
+  shard-source:
+    build:
+      context: ./shard_source
+    image: archive-recovery/shard-source:latest
+    container_name: archive-shard-source
+    restart: unless-stopped
+    environment:
+      DATA_DIR: /data
+      OBJECT_ID: ${OBJECT_ID:-demo-archive-001}
+      OBJECT_SIZE: ${OBJECT_SIZE:-180000}
+      STRIPE_DATA_BYTES: ${STRIPE_DATA_BYTES:-65536}
+      # A injected "timeout" sleeps this long by default; the API client
+      # times out sooner (SHARD_TIMEOUT_SECONDS) and reconstructs instead.
+      FAULT_TIMEOUT_SECONDS: "30"
+    ports:
+      - "${SHARD_SOURCE_PORT:-8081}:8081"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=3); sys.exit(0 if r.status==200 else 1)"
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  api:
+    build:
+      context: ./api
+    image: archive-recovery/api:latest
+    container_name: archive-recovery-api
+    restart: unless-stopped
+    environment:
+      OBJECT_ID: ${OBJECT_ID:-demo-archive-001}
+      MANIFEST_URL: http://shard-source:8081/manifest/${OBJECT_ID:-demo-archive-001}
+      SHARD_SOURCE_BASE_URL: http://shard-source:8081
+      # Per-slice fetch budget: a timed-out slice is recovered from the other
+      # two slices, so keep this comfortably below the injected timeout sleep.
+      SHARD_TIMEOUT_SECONDS: "${SHARD_TIMEOUT_SECONDS:-4}"
+      MAX_RANGE_BYTES: "67108864"
+      MANIFEST_RETRIES: "60"
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      shard-source:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3); sys.exit(0 if r.status==200 else 1)"
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
