@@ -49,6 +49,7 @@ demo:
 
 selftest:
 	$(PYTHON) scripts/selftest.py --api $(API_URL) --source $(SOURCE_URL) \
+	  --data-dir $(DATA_DIR) \
 	  --original $(DATA_DIR)/objects/$(OID)/object.bin
 
 local-seed: seed

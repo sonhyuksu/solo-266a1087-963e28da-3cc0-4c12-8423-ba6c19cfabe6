@@ -6,11 +6,18 @@
 #   shard-source : local HTTP shard server with timeout/corruption injection
 #                  (also seeds deterministic demo data into ./data on first run)
 #   api          : FastAPI offset/length range API with stripe verification
-#                  and XOR reconstruction.
+#                  and XOR reconstruction, plus on-disk slice repair
+#                  write-back.
 #
 # Published ports:
 #   API           http://localhost:8000  (docs at /docs)
 #   shard source  http://localhost:8081   (fault control at /faults)
+#
+# Repair note: ./data is a bind mount shared by both services, so a slice
+# written back through the shard source's PUT endpoint is the same file the
+# range readers fetch -- and it survives `docker compose restart` or
+# `down`/`up`.  Only deleting the host directory (or re-seeding with
+# --force) resets it.
 
 services:
   shard-source:

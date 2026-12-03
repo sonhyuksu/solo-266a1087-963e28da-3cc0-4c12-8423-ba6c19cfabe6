@@ -8,6 +8,8 @@ GET  /api/v1/objects/{object_id}/meta                 manifest geometry/hashes
 GET  /api/v1/objects/{object_id}/range?offset=&length=  raw object bytes
 GET  /range?offset=&length=                           alias for the configured
                                                       (single) object
+POST /api/v1/objects/{object_id}/stripes/{stripe}/slices/{slice_id}/repair
+                                                      repair one on-disk slice
 
 The range endpoint touches only the stripes covered by ``[offset,
 offset+length)``.  Every returned byte comes from a slice whose SHA-256
@@ -15,6 +17,12 @@ matches the manifest -- either fetched directly or reconstructed from the
 other two slices and digest-checked.  If any covered stripe cannot be made
 trustworthy the call fails with HTTP 502 and names the blocked stripes; no
 partial object bytes are returned.
+
+The repair endpoint fixes the *stored* redundancy: it reconstructs a
+damaged ``a`` / ``b`` / ``p`` slice from the other two (manifest-verified)
+slices and writes it back to the shard source atomically.  It is independent
+of range reads: reads never wait for a repair and only ever observe the
+whole old or whole new slice.
 """
 
 from __future__ import annotations
@@ -29,10 +37,11 @@ from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse, Response
 
 from .config import Settings
-from .manifest import Manifest, fetch_manifest
+from .manifest import Manifest, fetch_manifest, ManifestError
 from .recovery import StripeRecovery, recover_stripe
+from .repair import RepairError, repair_slice
 from .source_client import ShardSourceClient
-from .stripe import RangeError, resolve_end, stripe_spans
+from .stripe import SLICE_IDS, RangeError, resolve_end, stripe_spans
 
 logger = logging.getLogger("archive-recovery")
 logging.basicConfig(
@@ -52,6 +61,10 @@ async def lifespan(app: FastAPI):
     app.state.manifest = None
     source = ShardSourceClient(settings.shard_base_url, settings.shard_timeout_seconds)
     app.state.source = source
+    # One repair lock per (object, stripe, slice); concurrent repairs of the
+    # same slice are serialised in-process and the shard source's conditional
+    # PUT is the cross-process guard.
+    app.state.repair_locks: dict[tuple[str, int, str], asyncio.Lock] = {}
 
     # The shard source (and its seed step) may still be starting; wait for
     # the manifest instead of crashing the API container.
@@ -212,6 +225,137 @@ async def serve_range(
     return Response(content=body, headers=headers)
 
 
+async def serve_repair(
+    app: FastAPI,
+    object_id: str,
+    stripe: int,
+    slice_id: str,
+) -> JSONResponse:
+    """Reconstruct and write back one stored slice, or report it healthy.
+
+    HTTP status:
+    * 200 -- ``repaired`` or ``no_repair_needed``
+    * 404 -- unknown object
+    * 409 -- the conditional write lost a race to another writer that left
+      the slice still broken (reported with the observed on-disk digest)
+    * 422 -- invalid stripe / slice id
+    * 502 -- fetch, verification or write failed; ``original_unchanged``
+      reports whether the stored slice still has its pre-repair digest
+    * 503 -- manifest unavailable
+    """
+    manifest: Manifest | None = app.state.manifest
+    if manifest is None:
+        return _error(
+            503,
+            {
+                "error": "manifest_unavailable",
+                "message": "The manifest could not be loaded from the shard source.",
+            },
+        )
+    if object_id != manifest.object_id:
+        return _error(
+            404,
+            {
+                "error": "unknown_object",
+                "object_id": object_id,
+                "known_object_id": manifest.object_id,
+            },
+        )
+
+    if slice_id not in SLICE_IDS:
+        return _error(
+            422,
+            {
+                "error": "invalid_slice",
+                "object_id": object_id,
+                "stripe": stripe,
+                "slice": slice_id,
+                "allowed_slices": list(SLICE_IDS),
+            },
+        )
+    if stripe < 0 or stripe >= manifest.stripe_count:
+        return _error(
+            422,
+            {
+                "error": "stripe_out_of_range",
+                "object_id": object_id,
+                "stripe": stripe,
+                "stripe_count": manifest.stripe_count,
+            },
+        )
+
+    lock = app.state.repair_locks.setdefault(
+        (object_id, stripe, slice_id), asyncio.Lock()
+    )
+    logger.info(
+        "repair requested object=%s stripe=%d slice=%s",
+        object_id,
+        stripe,
+        slice_id,
+    )
+    try:
+        result = await repair_slice(
+            app.state.source, manifest, stripe, slice_id, lock
+        )
+    except RepairError as exc:
+        logger.warning(
+            "repair failed object=%s stripe=%d slice=%s code=%s: %s",
+            object_id,
+            stripe,
+            slice_id,
+            exc.code,
+            exc.message,
+        )
+        return _error(
+            exc.status_code,
+            exc.to_dict(object_id, stripe, slice_id),
+        )
+    except ManifestError as exc:
+        return _error(
+            500,
+            {
+                "error": "manifest_inconsistent",
+                "object_id": object_id,
+                "stripe": stripe,
+                "slice": slice_id,
+                "message": str(exc),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - never leave a repair unexplained
+        logger.exception(
+            "unexpected repair failure object=%s stripe=%d slice=%s",
+            object_id,
+            stripe,
+            slice_id,
+        )
+        return _error(
+            500,
+            {
+                "error": "repair_internal_error",
+                "status": "failed",
+                "object_id": object_id,
+                "stripe": stripe,
+                "slice": slice_id,
+                "message": f"{type(exc).__name__}: {exc}",
+                "original_unchanged": False,
+                "details": {"stage": "unknown"},
+            },
+        )
+
+    logger.info(
+        "repair %s object=%s stripe=%d slice=%s on_disk_sha256=%s",
+        result.status,
+        object_id,
+        stripe,
+        slice_id,
+        (result.on_disk_sha256 or "")[:16],
+    )
+    body = result.to_dict()
+    body["error"] = None
+    body["http_status"] = 200
+    return JSONResponse(status_code=200, content=body)
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Archive Range Recovery API",
@@ -235,6 +379,7 @@ def create_app() -> FastAPI:
                 "/range?offset=0&length=1024",
                 "/api/v1/objects/{object_id}/meta",
                 "/api/v1/objects/{object_id}/range?offset=0&length=1024",
+                "POST /api/v1/objects/{object_id}/stripes/{stripe}/slices/{a|b|p}/repair",
             ],
             "manifest_loaded": manifest is not None,
             "object_id": manifest.object_id if manifest else None,
@@ -338,6 +483,47 @@ def create_app() -> FastAPI:
                 },
             )
         return await serve_range(app, manifest.object_id, offset, length)
+
+    repair_responses = {
+        200: {"description": "repaired, or the stored slice already matched"},
+        404: {"description": "Unknown object"},
+        409: {"description": "Conditional write lost a race; slice still broken"},
+        422: {"description": "Invalid stripe/slice"},
+        502: {"description": "Fetch/verify/write failed; original untouched"},
+        503: {"description": "Manifest unavailable"},
+    }
+
+    @app.post(
+        "/api/v1/objects/{object_id}/stripes/{stripe}/slices/{slice_id}/repair",
+        tags=["repair"],
+        summary=(
+            "Repair one stored slice (a, b or p) from the stripe's other two, "
+            "verify against the manifest, and write it back to the shard source"
+        ),
+        responses=repair_responses,
+    )
+    async def repair_object_slice(
+        object_id: str,
+        stripe: int,
+        slice_id: str,
+    ) -> JSONResponse:
+        return await serve_repair(app, object_id, stripe, slice_id)
+
+    @app.post(
+        "/api/v1/objects/{object_id}/repair",
+        tags=["repair"],
+        summary=(
+            "Convenience alias: repair one stored slice; pass stripe and "
+            "slice as query parameters"
+        ),
+        responses=repair_responses,
+    )
+    async def repair_object_slice_alias(
+        object_id: str,
+        stripe: int = Query(..., ge=0, description="Stripe index"),
+        slice_id: str = Query(..., alias="slice", description="a, b or p"),
+    ) -> JSONResponse:
+        return await serve_repair(app, object_id, stripe, slice_id)
 
     return app
 
